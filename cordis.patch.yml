@@ -1,0 +1,26 @@
+- insert:
+    - id: sidebar-usage
+      name: '@local/dsh-sidebar-usage'
+      config:
+        timezone: Asia/Shanghai
+        refreshIntervalMs: 20000
+        balanceCacheMs: 25000
+        official: auto
+        officialCacheMs: 60000
+        officialRetryMs: 60000
+        userToken: ''
+        peakMultiplier: 2
+        peakHours: [[9, 12], [14, 18]]
+        pricing:
+          deepseek-flash:
+            cacheHit: 0.02
+            cacheMiss: 1
+            output: 4
+          deepseek-v4-pro:
+            cacheHit: 0.15
+            cacheMiss: 4.5
+            output: 13.5
+        fallbackPricing:
+          cacheHit: 0.02
+          cacheMiss: 1
+          output: 4

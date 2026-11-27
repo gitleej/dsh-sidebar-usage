@@ -1,0 +1,7 @@
+# Local state written by the plugin (contains the Platform session token)
+sidebar-usage.json
+
+node_modules/
+.tmp/
+*.log
+.DS_Store

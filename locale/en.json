@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Sidebar usage",
+    "description": "Shows the DeepSeek account balance, today's token usage, and today's spend in the left sidebar above Settings. Usage and spend come from the Platform usage endpoints first; when those reject the account, the card falls back to provider-reported tokens priced with the configured per-model prices and says which source it used. Click the card for today's breakdown."
+  }
+}
