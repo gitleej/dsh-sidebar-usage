@@ -54,6 +54,8 @@ window.__ModuleLoader__.load({
       retry: '点击重试',
       officialNote: '官方用量与消费',
       utcDay: '月度接口 · UTC 日',
+      localEarly: '本地补 00:00–{boundary}',
+      localDayNote: '本地统计（平台日自 {boundary} 起算）',
       officialUnavailable: '官方接口不可用',
       useToken: '填入平台 token',
       tokenPlaceholder: '粘贴平台 userToken',
@@ -93,6 +95,8 @@ window.__ModuleLoader__.load({
       retry: 'click to retry',
       officialNote: 'Official usage and spend',
       utcDay: 'monthly endpoint · UTC days',
+      localEarly: 'local {boundary} pre-boundary slice',
+      localDayNote: 'local only (Platform day starts {boundary})',
       officialUnavailable: 'Official endpoint unavailable',
       useToken: 'Use a Platform token',
       tokenPlaceholder: 'Paste the Platform userToken',
@@ -369,7 +373,9 @@ window.__ModuleLoader__.load({
           ? String(value.official.detail).slice(0, 48)
           : ''
         const officialFailed = value !== null && !official && value.official
-          && value.official.status !== 'off' && value.official.status !== 'signed-out'
+          && value.official.status !== 'off'
+          && value.official.status !== 'signed-out'
+          && value.official.status !== 'before-boundary'
         const tokensText = value === null ? null : formatTokens(totals.tokens)
         const costText = value === null ? '—' : formatMoney(totals.cost, symbol)
         const summary = value === null
@@ -393,11 +399,20 @@ window.__ModuleLoader__.load({
         }
 
         const models = (value && value.models) || []
-        const noteParts = official
-          ? [value.official && value.official.approximate
-            ? `${t('officialNote')}（${t('utcDay')}）`
-            : t('officialNote')]
-          : [t('estimate'), value && value.peak ? t('peak') : t('offPeak')]
+        const meta = (value && value.official) || {}
+        const boundary = Number.isFinite(meta.boundaryHour) && meta.boundaryHour > 0
+          ? `${String(meta.boundaryHour).padStart(2, '0')}:00`
+          : ''
+        let noteParts
+        if (official && meta.composition === 'official+local-early') {
+          noteParts = [`${t('officialNote')} + ${t('localEarly').replace('{boundary}', boundary)}`]
+        } else if (official) {
+          noteParts = [meta.approximate ? `${t('officialNote')}（${t('utcDay')}）` : t('officialNote')]
+        } else if (meta.composition === 'local-day') {
+          noteParts = [t('localDayNote').replace('{boundary}', boundary), t('estimate'), value && value.peak ? t('peak') : t('offPeak')]
+        } else {
+          noteParts = [t('estimate'), value && value.peak ? t('peak') : t('offPeak')]
+        }
         if (officialFailed) noteParts.push(`${t('officialUnavailable')}${officialDetail ? `（${officialDetail}）` : ''}`)
         const tokenControls = officialFailed
           ? h('div', { className: 'dsh-su-token' },

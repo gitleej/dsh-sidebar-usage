@@ -217,6 +217,14 @@ export function apply(ctx, config = {}) {
   let totals = emptyUsage()
   /** Today's cost in CNY and per-model rows. */
   const byModel = new Map()
+  /** Local usage before the Platform UTC day begins (local midnight to the UTC boundary). */
+  let earlyTotals = emptyUsage()
+  /** Local per-model rows for that early slice. */
+  const earlyByModel = new Map()
+  /** Start of today in local time, epoch ms. */
+  let dayStart = 0
+  /** End of the early slice: the instant the Platform UTC day starts locally. */
+  let earlyCutoff = 0
   /** Cached wallet read. */
   let balanceCache = { at: 0, value: undefined }
   /** Last completed log backfill. */
@@ -256,6 +264,14 @@ export function apply(ctx, config = {}) {
     day = next
     totals = emptyUsage()
     byModel.clear()
+    earlyTotals = emptyUsage()
+    earlyByModel.clear()
+    const localMidnight = Date.parse(`${next}T00:00:00Z`) - offset
+    dayStart = localMidnight
+    // The Platform exposes UTC-day buckets only; east of UTC that day starts
+    // mid-morning locally (08:00 for Asia/Shanghai), leaving a local early slice
+    // the official buckets cannot see.
+    earlyCutoff = offset > 0 ? localMidnight + offset : localMidnight
   }
 
   /**
@@ -311,6 +327,25 @@ export function apply(ctx, config = {}) {
     row.cacheWrite += cacheWrite
     row.output += output
     row.cost += cost
+    // Keep the slice the Platform UTC-day buckets cannot see (local midnight to
+    // the zone's UTC boundary) so the card can report a whole local day.
+    if (at < earlyCutoff) {
+      earlyTotals.input += input
+      earlyTotals.cacheRead += cacheRead
+      earlyTotals.cacheWrite += cacheWrite
+      earlyTotals.output += output
+      earlyTotals.cost += cost
+      let earlyRow = earlyByModel.get(model)
+      if (earlyRow === undefined) {
+        earlyRow = { model, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 }
+        earlyByModel.set(model, earlyRow)
+      }
+      earlyRow.input += input
+      earlyRow.cacheRead += cacheRead
+      earlyRow.cacheWrite += cacheWrite
+      earlyRow.output += output
+      earlyRow.cost += cost
+    }
   }
 
   /**
@@ -614,6 +649,9 @@ export function apply(ctx, config = {}) {
    */
   const readOfficial = async (locale, version) => {
     if (options.official === 'off') return { status: 'off' }
+    // Before the Platform UTC day starts locally, today's bucket does not exist
+    // yet; the local fold is the only whole-day figure available.
+    if (offset > 0 && now() < earlyCutoff) return { status: 'before-boundary' }
     const ttl = officialCache.value?.status === 'ready' ? options.officialCacheMs : options.officialRetryMs
     if (officialCache.value !== undefined && now() - officialCache.at < ttl) return officialCache.value
     /** @type {object} */
@@ -770,7 +808,35 @@ export function apply(ctx, config = {}) {
     ensureDay()
     await sync(false)
     const at = now()
-    const official = await readOfficial(locale, version)
+    let official = await readOfficial(locale, version)
+    const earlyTokens = earlyTotals.input + earlyTotals.cacheRead + earlyTotals.cacheWrite + earlyTotals.output
+    let composition = 'none'
+    // The Platform only publishes UTC-day buckets. East of UTC that day starts
+    // mid-morning locally, so fold the local pre-boundary slice in to report a
+    // whole local day; before the boundary the bucket still holds yesterday, so
+    // the local figures stand alone.
+    if (official.status === 'before-boundary') {
+      composition = 'local-day'
+    } else if (official.status === 'ready' && offset > 0 && earlyTokens > 0) {
+      official = {
+        ...official,
+        composition: 'official+local-early',
+        earlyTokens,
+        earlyCost: round(earlyTotals.cost, 6),
+        totals: {
+          cacheMiss: official.totals.cacheMiss + earlyTotals.input,
+          cacheHit: official.totals.cacheHit + earlyTotals.cacheRead,
+          output: official.totals.output + earlyTotals.output,
+          requests: official.totals.requests,
+          tokens: official.totals.tokens + earlyTokens,
+        },
+        cost: official.cost + earlyTotals.cost,
+        models: mergeEarlyModels(official.models, earlyByModel),
+      }
+      composition = 'official+local-early'
+    } else if (official.status === 'ready') {
+      composition = 'official'
+    }
     const localModels = [...byModel.values()]
       .sort((left, right) => right.cost - left.cost || right.input + right.output - (left.input + left.output))
       .map(row => ({
@@ -806,6 +872,10 @@ export function apply(ctx, config = {}) {
         tokenSource: official.tokenSource ?? null,
         source: official.source ?? null,
         approximate: official.approximate === true,
+        composition,
+        boundaryHour: offset > 0 ? offset / 3_600_000 : 0,
+        earlyTokens: official.earlyTokens ?? 0,
+        earlyCost: official.earlyCost ?? 0,
       },
       totals: officialReady
         ? {
@@ -827,7 +897,7 @@ export function apply(ctx, config = {}) {
       models,
       balance: await readBalance(locale, version),
       currency: officialReady ? official.currency : 'CNY',
-      estimated: !officialReady,
+      estimated: !officialReady || composition === 'official+local-early',
     }
   }
 
@@ -922,6 +992,35 @@ export function apply(ctx, config = {}) {
   computeOffset()
   ensureDay()
   void sync(true).catch(() => {})
+}
+
+/**
+ * Merge the local pre-boundary rows into the official per-model rows.
+ * @param {Array<{model: string, cacheMiss: number, cacheHit: number, output: number, cost: number}>} official - official rows.
+ * @param {Map<string, {model: string, input: number, cacheRead: number, cacheWrite: number, output: number, cost: number}>} early - local rows for the pre-boundary slice.
+ * @returns {Array<object>} merged rows in official order, then extra local models.
+ */
+function mergeEarlyModels(official, early) {
+  const merged = new Map()
+  for (const row of official ?? []) merged.set(row.model, { ...row })
+  for (const row of early.values()) {
+    const existing = merged.get(row.model)
+    if (existing === undefined) {
+      merged.set(row.model, {
+        model: row.model,
+        cacheMiss: row.input,
+        cacheHit: row.cacheRead,
+        output: row.output,
+        cost: row.cost,
+      })
+    } else {
+      existing.cacheMiss += row.input
+      existing.cacheHit += row.cacheRead
+      existing.output += row.output
+      existing.cost += row.cost
+    }
+  }
+  return [...merged.values()]
 }
 
 /**
