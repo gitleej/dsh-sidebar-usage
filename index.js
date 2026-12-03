@@ -608,6 +608,19 @@ export function apply(ctx, config = {}) {
   }
 
   /**
+   * Day-aligned hourly window the Platform expects: the browser rounds the zone
+   * offset to whole hours and shifts the bounds by the remainder (its own `pi`).
+   * @returns {{startSec: number, endSec: number, tzSec: number, nowSec: number}} aligned window.
+   */
+  const platformWindow = () => {
+    const offsetSec = Math.round(offset / 1000)
+    const tzSec = 3600 * Math.floor(offsetSec / 3600)
+    const remainder = offsetSec - tzSec
+    const startSec = Math.floor((Date.parse(`${dayKey(now())}T00:00:00Z`) - offset) / 1000) + remainder
+    return { startSec, endSec: startSec + 86_400, tzSec, nowSec: Math.floor(now() / 1000) }
+  }
+
+  /**
    * Validate one pasted token against either Platform usage surface.
    * @param {string} token - candidate token.
    * @param {string} locale - active UI language.
@@ -615,9 +628,8 @@ export function apply(ctx, config = {}) {
    */
   const probeToken = async (token, locale) => {
     const headers = usageHeaders(token, locale, releaseVersion, {})
-    const startSec = Math.floor((Date.parse(`${dayKey(now())}T00:00:00Z`) - offset) / 1000) - 86_400
-    const endSec = Math.floor(now() / 1000)
-    const windowQuery = `start=${startSec}&end=${endSec}&tz=${Math.round(offset / 1000)}`
+    const window = platformWindow()
+    const windowQuery = `start=${window.startSec}&end=${window.endSec}&tz=${window.tzSec}`
     let firstError
     try {
       const payload = await requestUsageJson(
@@ -649,9 +661,6 @@ export function apply(ctx, config = {}) {
    */
   const readOfficial = async (locale, version) => {
     if (options.official === 'off') return { status: 'off' }
-    // Before the Platform UTC day starts locally, today's bucket does not exist
-    // yet; the local fold is the only whole-day figure available.
-    if (offset > 0 && now() < earlyCutoff) return { status: 'before-boundary' }
     const ttl = officialCache.value?.status === 'ready' ? options.officialCacheMs : options.officialRetryMs
     if (officialCache.value !== undefined && now() - officialCache.at < ttl) return officialCache.value
     /** @type {object} */
@@ -669,16 +678,19 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * Read today from the per-key window series (precise local-day buckets).
+   * Read today from the platform's hourly per-key series.
+   *
+   * The Platform only answers a day-aligned range: `start` is local midnight in
+   * the zone's whole-hour frame and `end` is one day later. Buckets are hourly,
+   * so the elapsed hours up to now are exactly the local day so far.
    * @param {object} session - account session facts.
    * @param {{token: string, source: string}} chosen - resolved token.
    * @param {Record<string, string>} headers - request headers.
-   * @param {number} startSec - local midnight in unix seconds.
-   * @param {number} endSec - now in unix seconds.
    * @returns {Promise<object>} ready result.
    */
-  const officialByKey = async (session, chosen, headers, startSec, endSec) => {
-    const query = `start=${startSec}&end=${endSec}&tz=${Math.round(offset / 1000)}`
+  const officialByKey = async (session, chosen, headers) => {
+    const window = platformWindow()
+    const query = `start=${window.startSec}&end=${window.endSec}&tz=${window.tzSec}`
     const endpoint = `${session.origin}/api/v0/usage/by_api_key`
     const amount = await requestUsageJson(`${endpoint}/amount?${query}`, headers)
     const cost = await requestUsageJson(`${endpoint}/cost?${query}`, headers)
@@ -686,8 +698,8 @@ export function apply(ctx, config = {}) {
     if (!Array.isArray(series)) {
       throw new UsageSourceError('protocol', `by-key payload shape (${describeShape(amount)})`)
     }
-    const amounts = foldOfficialAmount(amount, startSec, endSec)
-    const costs = foldOfficialCost(cost, startSec, endSec)
+    const amounts = foldOfficialAmount(amount, window.startSec, window.nowSec)
+    const costs = foldOfficialCost(cost, window.startSec, window.nowSec)
     if (amounts === null && costs === null) {
       throw new UsageSourceError('empty', `no buckets in window (series=${series.length})`)
     }
@@ -774,11 +786,9 @@ export function apply(ctx, config = {}) {
       return { status: 'signed-out', tokenSource: chosen.source, configured: false }
     }
     const headers = usageHeaders(chosen.token, locale, version, session.headers)
-    const startSec = Math.floor((Date.parse(`${dayKey(now())}T00:00:00Z`) - offset) / 1000)
-    const endSec = Math.floor(now() / 1000)
     const attempts = officialPreferred === 'monthly'
-      ? [() => officialMonthly(session, chosen, headers), () => officialByKey(session, chosen, headers, startSec, endSec)]
-      : [() => officialByKey(session, chosen, headers, startSec, endSec), () => officialMonthly(session, chosen, headers)]
+      ? [() => officialMonthly(session, chosen, headers), () => officialByKey(session, chosen, headers)]
+      : [() => officialByKey(session, chosen, headers), () => officialMonthly(session, chosen, headers)]
     const failures = []
     for (const attempt of attempts) {
       try {
@@ -817,7 +827,7 @@ export function apply(ctx, config = {}) {
     // the local figures stand alone.
     if (official.status === 'before-boundary') {
       composition = 'local-day'
-    } else if (official.status === 'ready' && offset > 0 && earlyTokens > 0) {
+    } else if (official.status === 'ready' && official.source === 'monthly' && offset > 0 && earlyTokens > 0) {
       official = {
         ...official,
         composition: 'official+local-early',
@@ -1289,8 +1299,11 @@ function foldOfficialAmount(payload, startSec, endSec) {
  * @returns {{cost: number, currency: string, rows: Map<string, number>}|null} folded cost.
  */
 function foldOfficialCost(payload, startSec, endSec) {
-  const blocks = payload?.data?.biz_data
-  if (!Array.isArray(blocks)) return null
+  const biz = payload?.data?.biz_data
+  // The monthly surfaces answer an array of currency blocks; the hourly per-key
+  // surface nests the same blocks under `data`.
+  const blocks = Array.isArray(biz) ? biz : (Array.isArray(biz?.data) ? biz.data : null)
+  if (blocks === null) return null
   const windowSpend = block => {
     let spend = 0
     for (const entry of block?.series ?? []) {
